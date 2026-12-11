@@ -1,0 +1,164 @@
+import os
+import httpx
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+from huggingface_hub import hf_hub_download
+from llama_cpp import Llama
+
+app = FastAPI()
+
+# Pre-wired to your live Smart AI Helper server (override anytime in Render Env Vars)
+HELPER_URL = os.getenv(
+    "HELPER_URL",
+    "https://ai-usuwork-severs-ickwpqlc8cn3.onrender.com"
+).rstrip("/")
+
+# ~258 MB quantized 360M model — fits safely inside Render's 512 MB RAM limit
+model_path = hf_hub_download(
+    repo_id="bartowski/SmolLM2-360M-Instruct-GGUF",
+    filename="SmolLM2-360M-Instruct-Q4_K_M.gguf"
+)
+
+llm = Llama(
+    model_path=model_path,
+    n_ctx=1536,
+    n_threads=2,
+    verbose=False
+)
+
+class Turn(BaseModel):
+    role: str
+    content: str
+
+class ChatRequest(BaseModel):
+    message: str
+    history: list[Turn] = []
+    use_helper: bool = True
+
+@app.post("/chat")
+async def chat(req: ChatRequest):
+    helper_context = ""
+    helper_status = "off"
+
+    if req.use_helper and HELPER_URL:
+        try:
+            # 55s timeout handles cold-start wake-up if Smart AI Helper was asleep
+            async with httpx.AsyncClient(timeout=55.0) as client:
+                r = await client.post(
+                    f"{HELPER_URL}/assist",
+                    json={"query": req.message}
+                )
+                if r.status_code == 200:
+                    helper_context = r.json().get("context", "")
+                    helper_status = "connected"
+                else:
+                    helper_status = f"error ({r.status_code})"
+        except Exception:
+            helper_status = "waking up / unreachable"
+
+    system_prompt = (
+        "You are a sharp, helpful, concise AI assistant. "
+        "Use the Smart Helper Notes below when relevant to give accurate, grounded answers."
+    )
+    if helper_context and helper_context != "No external facts found.":
+        system_prompt += f"\n\nSmart Helper Notes:\n{helper_context}"
+
+    messages = [{"role": "system", "content": system_prompt}]
+    # Keep last 4 messages so conversation flows naturally without exceeding 512 MB RAM
+    for turn in req.history[-4:]:
+        if turn.role in ("user", "assistant"):
+            messages.append({"role": turn.role, "content": turn.content})
+    messages.append({"role": "user", "content": req.message})
+
+    response = llm.create_chat_completion(
+        messages=messages,
+        max_tokens=280,
+        temperature=0.6
+    )
+    reply = response["choices"][0]["message"]["content"]
+    return {
+        "reply": reply,
+        "helper_status": helper_status,
+        "used_helper": bool(helper_context and helper_context != "No external facts found.")
+    }
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>The AI</title>
+      <style>
+        body { font-family: system-ui, sans-serif; background: #09090b; color: #fafafa; max-width: 640px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; height: 93vh; }
+        .top { display: flex; justify-content: space-between; align-items: center; padding-bottom: 10px; border-bottom: 1px solid #27272a; }
+        h2 { margin: 0; font-size: 17px; }
+        .controls { display: flex; align-items: center; gap: 12px; font-size: 13px; color: #a1a1aa; }
+        .clear-btn { background: #27272a; color: #e4e4e7; padding: 5px 10px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; }
+        #chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
+        .msg { padding: 10px 14px; border-radius: 14px; max-width: 84%; line-height: 1.45; white-space: pre-wrap; font-size: 15px; }
+        .user { background: #2563eb; align-self: flex-end; }
+        .bot { background: #18181b; border: 1px solid #27272a; align-self: flex-start; }
+        .tag { font-size: 11px; color: #60a5fa; margin-bottom: 4px; display: block; }
+        .bar { display: flex; gap: 8px; }
+        input[type=text] { flex: 1; padding: 12px; border-radius: 10px; border: 1px solid #3f3f46; background: #18181b; color: #fff; font-size: 16px; }
+        button.send { padding: 12px 18px; border-radius: 10px; border: none; background: #2563eb; color: #fff; font-weight: 600; font-size: 16px; }
+      </style>
+    </head>
+    <body>
+      <div class="top">
+        <h2>The AI</h2>
+        <div class="controls">
+          <label><input type="checkbox" id="helper" checked> Smart Helper</label>
+          <button class="clear-btn" onclick="clearChat()">Clear</button>
+        </div>
+      </div>
+      <div id="chat"><div class="msg bot">Connected to Smart AI Helper. Ask me anything!</div></div>
+      <div class="bar">
+        <input type="text" id="inp" placeholder="Ask anything..." onkeydown="if(event.key==='Enter') send()" />
+        <button class="send" onclick="send()">Send</button>
+      </div>
+      <script>
+        let history = [];
+
+        function clearChat() {
+          history = [];
+          document.getElementById('chat').innerHTML = '<div class="msg bot">Chat cleared. Ready!</div>';
+        }
+
+        async function send() {
+          const inp = document.getElementById('inp');
+          const chat = document.getElementById('chat');
+          const useHelper = document.getElementById('helper').checked;
+          const text = inp.value.trim();
+          if (!text) return;
+          inp.value = '';
+          chat.innerHTML += `<div class="msg user">${text}</div>`;
+
+          const wait = document.createElement('div');
+          wait.className = 'msg bot';
+          wait.innerText = useHelper ? 'Asking Smart Helper & generating...' : 'Thinking...';
+          chat.appendChild(wait);
+          chat.scrollTop = chat.scrollHeight;
+
+          try {
+            const res = await fetch('/chat', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({message: text, history: history, use_helper: useHelper})
+            });
+            const data = await res.json();
+            wait.innerHTML = (data.used_helper ? '<span class="tag">Verified via Smart Helper</span>' : '') + data.reply;
+            history.push({role: 'user', content: text});
+            history.push({role: 'assistant', content: data.reply});
+          } catch (e) {
+            wait.innerText = 'Server is waking up—tap Send again in a few seconds.';
+          }
+          chat.scrollTop = chat.scrollHeight;
+        }
+      </script>
+    </body>
+    </html>
+    """
