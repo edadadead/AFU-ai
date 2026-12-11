@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+llama-cpp-python
+huggingface-hub
+httpx
+pydantic
